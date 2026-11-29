@@ -1,0 +1,10 @@
+# FlagPilot Controller - Python Dependencies
+fastapi>=0.100.0,<=0.128.0
+uvicorn[standard]>=0.22.0
+pydantic>=2.0.0
+httpx>=0.24.0
+python-dotenv>=1.0.0
+
+# Testing & Development
+pytest>=7.0.0
+pytest-asyncio>=0.21.0
