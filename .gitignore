@@ -1,27 +1,32 @@
-# See https://help.github.com/articles/ignoring-files/ for more about ignoring files.
+# Environment
+.env
 
-# dependencies
-/node_modules
+# IDE / editor
+.vscode/
+*.swp
 
-# next.js
-/.next/
-/out/
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
 
-# production
-/build
+# Node / Next.js
+node_modules/
+.next/
+.cache/
+out/
 
-# debug
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-.pnpm-debug.log*
+# Build artifacts
+build/
+Dist/
+*.log
 
-# env files
-.env*
+# Backup / generated data
+PROJECT-BACKUP/
+*.sqlite
+*.db
 
-# vercel
-.vercel
-
-# typescript
-*.tsbuildinfo
-next-env.d.ts
+# OS files
+Thumbs.db
+Desktop.ini

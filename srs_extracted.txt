@@ -1,0 +1,1729 @@
+=== PAGE 1 ===
+FLAGPILOT
+SOFTWARE  REQUIREMENTS  SPECIFICATION
+Local demonstration deployment only    No authentication    No production access control
+v2.2    FINAL    25 November 2026
+FlagPilot
+Safe Progressive Rollouts
+on Flagsmith
+A rollout controller that exposes a flag to more users only while the exposed cohort stays
+healthy — and returns to the last safe state automatically, verifiably, and with an audit trail that
+proves it.
+Field
+Detail
+Document
+Software Requirements Specification (SRS)
+Version
+2.2 — FINAL, Professional Edition   (supersedes v2.1; all v2.1 demo-blockers and
+release-blockers fixed — see §0)
+Date
+25 November 2026
+Status
+Approved for build — no open decisions. If code and this document disagree, this
+document wins.
+Build window
+4 days  ·  Single controller instance  ·  SQLite only
+Demo
+2 minutes 30 seconds, locked script in §13 — must work on a fresh docker compose up
+Scope boundary
+Local demonstration only. No authentication, no TLS, no multi-tenancy, no production
+access control. All services bind to 127.0.0.1. See §11.
+How to read this document
+MUST / MUST NOT = normative and testable. Note / Rationale = why the rule exists. Requirements are
+numbered (FR-6.2, NFR-S1, …) so tests, code comments, and review notes can cite them precisely. If two
+sections appear to conflict, apply the precedence rule in §2.4. New in v2.2: every fix from the review is
+marked [FIXED in v2.2] where it first appears and is traced in §0.
+ One-sentence promise.   Auto = baseline  ·  Panic = last safe stage  ·  Kill = OFF.   Every decision is
+ audited.
+Prepared for the FlagPilot build team and demo reviewers. v2.2 closes the ten review findings by changing the normative contract itself
+— demo dwell, start-state, rollback recovery, concurrency, pinning, segment verification, traffic capacity, webhook dedup, and audit
+mapping — not by adding footnotes.
+
+
+=== PAGE 2 ===
+FlagPilot  —  Software Requirements Specification
+v2.2    FINAL
+Confidential    Local demonstration deployment only    See §11 for security scope
+Page 2
+Contents
+0
+v2.2 Fix Log — what was wrong, what changed, where it is now normative
+1
+Introduction — purpose, goals, non-goals, definitions, actors
+2
+Decisions & Precedence — locked choices
+3
+System Overview — architecture, Flagsmith integration & verification, startup contract
+4
+Data Model — SQLite, 4 tables, audit immutability
+5
+Identity, Bucketing & Cohort — deterministic bucket, measured cohort
+6
+Rollout Engine — PENDING start, poll loop, stages, pause, concurrency & idempotency
+7
+Health Gate — OR-gate, consecutive failures, per-stage metrics window
+8
+Traffic & Simulation — cohort-aware traffic with proven capacity, simulators
+9
+Rollback: Panic vs Kill — decision table, crash-safe verified procedure
+10
+API Contract — endpoints, webhook dedup (exact), pagination, versioning
+11
+Security, Configuration & Deployment — localhost-only, env, Compose
+12
+Observability & Audit — dashboard, logs, actor/source mapping, metrics
+13
+Demo Script (Locked) — 2:30, dwell-consistent, two-flag Panic/Kill, pre-check
+14
+Build Plan — 4 days with exit criteria
+15
+Testing & Acceptance — 16 criteria (A1–A16)
+16
+Risks, Loopholes & Self-Review
+A
+Appendix A — Environment & Docker Compose (complete)
+B
+Appendix B — Change Log, Repository Structure & Document Control
+v2.1 is superseded
+Do not build from v2.1. Its demo timeline contradicted its own dwell rule, its start-state allowed a rollout to
+claim RUNNING before Flagsmith was verified, and its rollback recovery only verified instead of re-restoring
+after a crash. v2.2 replaces those three behaviours normatively.
+Conventions.   monospace = exact API field, env var, SQL, or code identifier.   [DEMO] = must work in the
+2:30 video.   [NORMATIVE] = testable requirement.   [FIXED in v2.2] = changed from v2.1 in response to
+review.   Timestamps are UTC, ISO-8601. Percentages are fractions in APIs (0.25) and % in the UI (25%).
+Durations are seconds unless suffixed _ms.
+0   v2.2 Fix Log
+Every review finding, the exact change, and where it is now normative. A reviewer can verify v2.2 by checking this
+table against the cited section.
+
+
+=== PAGE 3 ===
+FlagPilot  —  Software Requirements Specification
+v2.2    FINAL
+Confidential    Local demonstration deployment only    See §11 for security scope
+Page 3
+0.1   Critical — Demo Blockers (fixed before the demo)
+#
+Review finding
+v2.2 fix — normative change
+Where
+C1
+Demo dwell-time
+contradiction: demo
+advanced before dwell
+expired.
+Demo rollout now uses dwell_sec = 15 (not 60).
+Demo timeline is computed from dwell + poll interval
+(§13, §13.3). Engine rule unchanged: advance only
+after dwell expiry. No demo step may claim an
+advance before dwell expiry.
+§6.3, §13, §13.3
+C2
+Panic / Kill scenario
+conflict: auto rollback could
+make rollout terminal,
+blocking later manual
+Panic/Kill.
+Demo uses two separate flags / rollouts: Flag A for
+auto-Panic, Flag B for manual Panic then Kill. Plus
+normative rule: ROLLED_BACK is NOT terminal —
+a new rollout may start after ROLLED_BACK;
+KILLED is terminal until a human re-enables the
+flag. Auto-Panic therefore never blocks the manual
+demo.
+§9.2, §9.4, §13
+C3
+Restart during rollback
+could leave Flagsmith
+partially restored.
+Restart recovery now re-executes the restore steps
+idempotently, then verifies — not verify-only.
+Restore steps are defined as idempotent (set default /
+set threshold / clear overrides). Recovery loops on
+poll ticks until VERIFIED or operator intervenes.
+Crash window and recovery states are enumerated.
+§3.3, §9.3, §9.6
+C4
+Concurrent rollout
+validation missed
+PENDING and ROLLBAC
+K_IN_PROGRESS.
+Active-status set is now PENDING, RUNNING,
+PAUSED, PAUSED_NEEDS_TRAFFIC,
+ROLLBACK_IN_PROGRESS. Starting while any of
+these exists for the same flag → 409. Check is atomic
+under BEGIN IMMEDIATE. No gap between
+PENDING and RUNNING can be exploited.
+§6.1, §6.6
+
+
+=== PAGE 4 ===
+FlagPilot  —  Software Requirements Specification
+v2.2    FINAL
+Confidential    Local demonstration deployment only    See §11 for security scope
+Page 4
+0.2   Important — Before Final Release
+#
+Review finding
+v2.2 fix — normative change
+Where
+I1
+Start-state transition
+ambiguous.
+Rollout stays PENDING until Flagsmith mutation and
+GET verification succeed. Only then → RUNNING.
+On failure → PENDING + error, flag untouched,
+retryable. No RUNNING-before-verification.
+§6.1
+I2
+Flagsmith version left for
+Day 1.
+Pin is now locked: flagsmith/flagsmith:2.109.0. No
+Day-1 TBD. Changing it requires an SRS amendment
+(v2.2.1+) and re-running the §3.2 verification suite.
+No placeholder, no :latest.
+§2.1, §2.2, §3.2
+I3
+Segment verification not
+defined.
+New §3.2 verification suite: threshold-change,
+restoration, override-clear, and bucket-trait tests that
+must pass on the pinned image before build Day 2.
+§3.2
+I4
+Traffic generator capacity
+unproven.
+Capacity is now defined: requests are not unique
+identities — the generator cycles demo identities, so
+any cohort_requests is generatable. Formula + cap +
+test given.
+§8.1, §8.4
+I5
+Webhook dedup
+underspecified.
+Exact dedup key defined: event_id → id →
+SHA256(canonical JSON) fallback. Canonicalisation,
+storage, and TTL defined.
+§10.1
+I6
+Audit actor/source
+mapping undefined.
+Normative actor × source matrix (§12.1). Every audit
+row must carry one of the defined pairs; anything else
+→ 500 + log, never silently mislabelled.
+§12.1
+How to verify v2.2
+Run acceptance tests A13–A16 (§15). They are the new tests for C1–C4 / I1–I6. If A13–A16 pass, the review
+findings are closed. If any fails, do not demo.
+1   Introduction
+Why FlagPilot exists, what it will and will not do.
+1.1   Purpose
+FlagPilot is a rollout controller that sits on top of Flagsmith. Flagsmith stores the flag; FlagPilot decides how
+fast to expose it, watches the exposed cohort, and rolls back when health fails. Without FlagPilot, an
+engineer flips a flag to 100% and hopes. With FlagPilot, exposure grows 10 → 25 → 50 → 100% only while
+health holds — and any failure returns exposure to safety automatically.
+This SRS is the single build contract. If a behaviour is not in here, do not build it. If code and this document
+disagree, this document wins (see §2.4).
+1.2   Goals
+ G1 — Safe by default. No rollout starts without a baseline snapshot. No stage advances without enough
+cohort traffic and a PASS verdict.
+ G2 — Fail safe, never fail open. On ambiguity, error, crash, or restart, restore baseline and mark
+FAILED. Never leave a rollout stuck in RUNNING.
+
+
+=== PAGE 5 ===
+FlagPilot  —  Software Requirements Specification
+v2.2    FINAL
+Confidential    Local demonstration deployment only    See §11 for security scope
+Page 5
+ G3 — Measure, don't claim. Cohort size, exposure, error rate, and p95 are measured from real
+requests, never assumed from a threshold.
+ G4 — Provable. Every decision is in an immutable audit log with the metrics that caused it. A reviewer
+can replay the demo from audit alone.
+ G5 — Demo-proof. The 2:30 demo in §13 must work on a fresh docker compose up, with no manual
+fixes and no hoping for random traffic.
+1.3   Non-Goals — Deliberately Excluded in v2.2
+Each exclusion was tested against does adding this make the system better for this scope? Each failed — it
+would add a failure mode without proving safe rollout.
+Excluded
+Rationale
+Multi-flag rollouts,
+canary-by-region, A/B
+testing, multivariate
+flags
+Each adds a second exposure model that can drift from FlagPilot's. None is needed to prove
+safe rollout. Note: the demo uses two separate flags (§13) — that is two independent rollouts,
+not a multi-flag rollout.
+Automatic forward
+recovery (re-trying a
+failed rollout)
+Auto-retry can flap a bad flag ON/OFF repeatedly. After a rollback, a human must start a new
+rollout.
+Cohort-vs-baseline
+statistical comparison
+as the health signal
+Adds false precision and a loophole: a degrading baseline masks cohort failure. Fixed
+thresholds (§7) are simple, testable, demo-able.
+Authentication / RBAC /
+TLS / multi-tenancy
+Localhost-only demo scope. See §11. Adding half-baked auth would be worse than honest
+localhost-only.
+Horizontal scaling /
+multi-instance controller
+Two engines polling one rollout could double-advance or double-rollback. Single instance +
+DB lock (§6.6) closes this.
+
+
+=== PAGE 6 ===
+FlagPilot  —  Software Requirements Specification
+v2.2    FINAL
+Confidential    Local demonstration deployment only    See §11 for security scope
+Page 6
+1.4   Definitions
+Term
+Normative definition
+Flag
+A Flagsmith feature flag, e.g. new-checkout. Has a default value, segment rules, and
+overrides.
+Bucket
+SHA256(flag_name + ':' + identity) mod 100. Deterministic, 0–99. See §5.
+Segment threshold
+The bucket cutoff in Flagsmith. bucket < threshold = exposed. A rule, not a headcount.
+Cohort
+Identities / requests with bucket < current threshold. The exposed population.
+Stage
+One step in a rollout (10, 25, 50, 100). Has a dwell period, health checks, and its own metrics
+window.
+Baseline
+The last known safe state: flag default + segment rules + overrides + environment ID +
+timestamp. Snapshotted before rollout.
+Panic
+Rollback to the last safe stage (e.g. 25% → 10%). The flag stays ON for a safe subset.
+Kill
+Rollback to OFF (threshold 0, default OFF, overrides cleared). Terminal until a human
+re-enables the flag.
+Health verdict
+Per-cycle PASS / FAIL computed by the OR-gate in §7.
+Evaluation window
+Requests with timestamp ≥ stage_started_at (adjusted for pauses). Only these count for the
+current stage.
+Audit
+The append-only decision log. Immutable via DB trigger. See §4.2 and §12.
+Active rollout
+A rollout in PENDING, RUNNING, PAUSED, PAUSED_NEEDS_TRAFFIC, or
+ROLLBACK_IN_PROGRESS. Blocks a new start for the same flag (§6.1).
+Terminal rollout
+A rollout in COMPLETED, FAILED, ROLLED_BACK, or KILLED. ROLLED_BACK is terminal
+as a rollout but does NOT block a new rollout; KILLED blocks a new rollout until the flag is
+human-re-enabled (§9.2).
+1.5   Actors
+Actor
+Code
+Permissions
+Demo operator
+HUMAN
+Starts a rollout; pauses / resumes; clicks Panic / Kill; explains decisions
+on camera.
+Controller engine
+AUTO
+Polls every 10 s; advances, pauses, or auto-rolls back per the decision
+table (§9.1).
+Webhook
+WEBHOOK
+Notifies the controller that Flagsmith changed. Optimisation only — never
+changes state directly.
+Traffic generator
+SYSTEM
+Generates cohort + baseline requests; runs error / latency simulators.
+2   Decisions & Precedence
+The locked choices that resolve every v1.x contradiction. Read this before building.
+
+
+=== PAGE 7 ===
+FlagPilot  —  Software Requirements Specification
+v2.2    FINAL
+Confidential    Local demonstration deployment only    See §11 for security scope
+Page 7
+2.1   Locked Decisions
+Decision
+v2.2 Choice
+Why — and which loophole it closes
+Database
+SQLite only. File
+flagpilot.db. No Postgres
+service.
+One DB = one trigger syntax, one backup, zero extra services to
+fail.
+Poll interval
+10 seconds, everywhere.
+POLL_INTERVAL_SEC=10.
+Kills the 10 s-vs-30 s contradiction. 10 s is fast enough for a 2:30
+demo (≤ 2 cycles to detect failure).
+Flagsmith image
+flagsmith/flagsmith:2.1
+09.0, pinned and locked.
+Never :latest, never TBD.
+[FIXED in v2.2 — I2]
+Reproducibility: a fresh pull on judging day must behave
+identically to dev day. Changing the pin requires an SRS
+amendment + re-verification (§2.2, §3.2).
+Source of truth
+Poll / GET verification wins.
+Webhook never changes state
+directly.
+Closes webhook-spoof, duplicate-delivery, and out-of-order
+loopholes (§10.1).
+Health signal
+OR-gate on fixed thresholds.
+No cohort-vs-baseline
+statistics.
+Closes the AND-gate loophole where one bad signal masks the
+other (§7).
+Rollback claim
+Verified, reconcilable — NOT
+atomic. Crash-safe re-restore
++ verify (§9.3, §9.6).
+Flagsmith has no transaction API; claiming atomicity would be
+false. Verification + retry is honest and sufficient.
+Network
+All host ports 127.0.0.1 only.
+A no-auth demo must not be reachable from the LAN (§11).
+Metrics
+Per-stage window only. Never
+cumulative.
+Closes the cross-stage poisoning loophole (§7.4).
+Demo dwell
+15 s in the demo (dwell_sec
+= 15). Production default
+remains 60 s. [FIXED in v2.2
+— C1]
+Demo timeline is now dwell-consistent (§13.3). The demo does
+not use a special engine path — it uses the same engine with a
+shorter, legal dwell.
+2.2   Flagsmith Version — Locked, Not TBD [FIXED in v2.2 — I2]
+The pin is flagsmith/flagsmith:2.109.0. There is no Day-1 decision, no placeholder, and no 2.XX.X.
+If 2.109.0 cannot be pulled or fails the §3.2 verification suite, the build stops: record the failure, choose a
+new exact tag, re-run §3.2 in full, and issue an SRS amendment (v2.2.1 or higher) that updates §2.1, §3.2,
+Appendix A, and the README in the same change. A version change without an SRS amendment is a build
+failure.
+2.3   Assumptions
+ Flagsmith Management API on the pinned image supports: create flag, read flag, set default, set
+segment rule / threshold, set and clear overrides, list environment. Proven by the §3.2 suite, not
+assumed.
+ Demo uses 200 synthetic identities, user-000 … user-199. Real exposure is measured, not
+assumed.
+ Single controller instance. No horizontal scaling in v2.2 (see §1.3).
+
+
+=== PAGE 8 ===
+FlagPilot  —  Software Requirements Specification
+v2.2    FINAL
+Confidential    Local demonstration deployment only    See §11 for security scope
+Page 8
+2.4   Precedence
+Precedence rule
+If sections conflict, apply in this order: (1) §2 Locked Decisions  ·  (2) §9 Decision Table for engine behaviour
+ ·  (3) §10 API Contract for request/response shapes  ·  (4) §13 Demo Script for demo ordering. Report the
+conflict in the README; do not silently pick a side.
+3   System Overview
+Architecture, Flagsmith integration & verification, and the startup contract.
+3.1   Architecture
+Figure 1 — System topology (all host ports 127.0.0.1)
+Browser Dashboard  (Next.js, :3000, 127.0.0.1)
+      |  HTTP only to the controller — NEVER to Flagsmith directly
+      v
+FlagPilot Controller  (FastAPI, :8000, 127.0.0.1)
+      |  Flagsmith Management API (INTERNAL Docker network)
+      v
+Flagsmith  (:8001 on host / :8000 internal) — flag + segments  [PINNED 2.109.0]
+      |
+SQLite flagpilot.db — rollouts + requests + audit (single file, volume-mounted)
+      ^
+Traffic Generator — cohort + baseline requests into the controller
+ Figure 1 — System topology. All host ports bind to 127.0.0.1 (see §11).
+Networking rule — NORMATIVE
+Dashboard → Controller only. Controller → Flagsmith only. Traffic Generator → Controller only. No
+component talks to Flagsmith except the controller. A dashboard that talked to Flagsmith directly could
+change a flag without audit or baseline — that bypass is the loophole this rule closes.
+3.2   Flagsmith Integration & Verification Suite [FIXED in v2.2 — I3]
+Use
+Do NOT use
+Flags, environments, segment rules (threshold), overrides,
+default value.
+Flagsmith multivariate / percentage rollouts, scheduled
+changes, Flagsmith audit, Flagsmith identities API for
+bucketing.
+Segment mechanism — NORMATIVE. One segment per flag, one rule: trait bucket < threshold,
+where bucket is a trait set by the controller / traffic generator from the §5 formula. The controller sets the
+trait per identity at request time; Flagsmith evaluates the rule. Flagsmith's own percentage rollout is not used,
+because its hashing cannot be reproduced for cohort preview — a second, drifting source of truth.
+
+
+=== PAGE 9 ===
+FlagPilot  —  Software Requirements Specification
+v2.2    FINAL
+Confidential    Local demonstration deployment only    See §11 for security scope
+Page 9
+FR-3.4 — Segment verification suite — must pass before build Day 2 [FIXED in v2.2 — I3]
+On the pinned image (2.109.0), run these five checks against a throwaway flag and record PASS/FAIL in the
+README. Build Day 2 MUST NOT start until all five pass: (V1) Create flag with default OFF → GET returns
+default OFF. (V2) Set segment threshold to 10 → GET returns threshold 10; set to 25 → GET returns 25
+(threshold change works and is readable). (V3) Set an override for one identity → GET returns it; clear
+overrides → GET returns empty (override set/clear works). (V4) Restore sequence: set default ON + threshold
+50 + override, then restore default OFF + threshold 0 + clear overrides → GET matches baseline exactly
+(restoration works). (V5) Bucket trait: set trait bucket=5 for identity A and bucket=50 for identity B with
+threshold 10 → Flagsmith evaluates A exposed, B not (trait evaluation works). If any check fails, §2.2 applies
+— stop, do not work around it in code.
+FR-3.5 — Verification evidence
+The suite is a checked-in script (tests/verify_flagsmith.py) plus its output log. A verbal 'it worked' is
+not evidence. The log must show the pinned image tag, the five checks, and PASS for each.
+3.3   Startup Contract
+FR-3.1 — Fail loudly on startup
+The controller MUST validate every required env var (Appendix A) on startup. A missing var → exit non-zero
+with the var name in the log. MUST NOT start with defaults for security-sensitive vars (API key, environment
+ID).
+FR-3.2 — Reconcile on restart — crash-safe [FIXED in v2.2 — C3]
+On startup, scan for rollouts in PENDING / RUNNING / PAUSED / PAUSED_NEEDS_TRAFFIC /
+ROLLBACK_IN_PROGRESS. For each: (a) if ROLLBACK_IN_PROGRESS → run the §9.6 rollback recovery
+(re-restore idempotently, then verify); (b) otherwise → mark FAILED, attempt baseline restoration via the
+same §9.3 procedure, log RESTART_RECONCILIATION. MUST complete within 30 s per rollout. A crash
+mid-rollout MUST NOT leave a rollout stuck or a flag half-exposed. See §9.6 for the full recovery state
+machine.
+FR-3.3 — Idempotent startup
+Running reconciliation twice (e.g. double restart) MUST NOT double-restore or double-log. Guard by status +
+idempotency key = rollout_id + 'restart' (see §6.6). Re-running recovery on an already-VERIFIED
+rollback is a no-op (verified by GET, logged as RESTART_RECONCILIATION_NOOP).
+3.4   Clock & Time
+All stage timing uses controller wall-clock UTC. Dwell is measured from stage_started_at, excluding
+PAUSED_NEEDS_TRAFFIC pause duration (§6.4). Do not use Flagsmith timestamps for dwell — Flagsmith
+does not know FlagPilot's stage model.
+4   Data Model
+SQLite, four tables, no exceptions.
+One database
+Database is SQLite. File flagpilot.db, volume-mounted in Compose. No Postgres. No second DB. All
+queries in this section are normative for metrics and audit semantics.
+
+
+=== PAGE 10 ===
+FlagPilot  —  Software Requirements Specification
+v2.2    FINAL
+Confidential    Local demonstration deployment only    See §11 for security scope
+Page 10
+Schema — SQLite DDL (normative column set)
+flags(id INTEGER PK, name TEXT UNIQUE NOT NULL, default_value TEXT NOT NULL,
+      environment_id TEXT NOT NULL, created_at TEXT NOT NULL)
+rollouts(id INTEGER PK, flag_id INTEGER NOT NULL REFERENCES flags(id),
+      stages_json TEXT NOT NULL, current_stage_idx INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL, stage_started_at TEXT NOT NULL,
+      paused_total_sec INTEGER NOT NULL DEFAULT 0, pause_started_at TEXT,
+      consecutive_failures INTEGER NOT NULL DEFAULT 0,
+      error_limit REAL NOT NULL, p95_threshold_ms INTEGER NOT NULL,
+      min_requests_per_stage INTEGER NOT NULL, required_consecutive_failures INTEGER 
+NOT NULL,
+      baseline_json TEXT NOT NULL, rollback_status TEXT NOT NULL DEFAULT 'NOT_STARTED
+',
+      rollback_target TEXT, rollback_reason TEXT, idempotency_key TEXT UNIQUE,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL)
+requests(id INTEGER PK, rollout_id INTEGER NOT NULL, flag_id INTEGER NOT NULL,
+      identity TEXT NOT NULL, bucket INTEGER NOT NULL, is_cohort INTEGER NOT NULL,
+      stage INTEGER NOT NULL, status TEXT NOT NULL, latency_ms INTEGER NOT NULL,
+      created_at TEXT NOT NULL)
+audit(id INTEGER PK, flag_id INTEGER, rollout_id INTEGER,
+      actor TEXT NOT NULL, source TEXT NOT NULL, action TEXT NOT NULL,
+      prev_state TEXT, new_state TEXT, reason TEXT,
+      metrics_snapshot_json TEXT, idempotency_key TEXT UNIQUE, created_at TEXT NOT NU
+LL)
+-- v2.2: no schema change. Actor/source values are constrained by §12.1.
+4.1   Why These Columns Exist
+Column(s)
+Loophole it closes
+stage_started_at +
+paused_total_sec +
+pause_started_at
+Per-stage window + pause accounting. Without pause fields,
+PAUSED_NEEDS_TRAFFIC would either reset dwell (unfair) or count paused time
+as healthy time (wrong).
+consecutive_failures
+The OR-gate counter must survive restarts. An in-memory counter would reset on
+crash and hide a second FAIL.
+baseline_json
+The rollback target is frozen at start. Without it, rollback would restore to whatever
+Flagsmith currently holds — which may already be corrupted.
+rollback_status +
+rollback_target +
+rollback_reason
+Partial-rollback tracking + verification (§9). Without them, a failed 3rd API call
+leaves unknown state.
+idempotency_key (rollouts +
+audit)
+Double-submit / double-webhook / double-restart cannot double-apply. See §6.6.
+requests.* (full log, not
+aggregates)
+Metrics must be recomputable per window. Aggregates alone cannot be
+re-windowed after a pause.
+
+
+=== PAGE 11 ===
+FlagPilot  —  Software Requirements Specification
+v2.2    FINAL
+Confidential    Local demonstration deployment only    See §11 for security scope
+Page 11
+4.2   Audit Immutability
+Audit immutability — SQLite triggers (normative)
+CREATE TRIGGER audit_no_update BEFORE UPDATE ON audit
+BEGIN SELECT RAISE(ABORT, 'audit is immutable'); END;
+CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit
+BEGIN SELECT RAISE(ABORT, 'audit is immutable'); END;
+ Audit rows are NEVER updated. Corrections are new rows with action = CORRECTION and a reason.
+ Self-check — is a trigger enough? Yes for v2.2 scope: single controller, single DB file, no direct DB
+access in the demo. For production, add file-level WORM / signed audit; out of scope, recorded as a
+residual risk in §16.
+4.3   Indexes & Retention
+ Indexes: requests(rollout_id, stage, created_at), audit(flag_id, created_at),
+rollouts(flag_id, status).
+ Retention: v2.2 keeps all rows (demo scale). No auto-deletion — deletion would destroy audit.
+4.4   No Transactions Table — A Deliberate Omission
+v2.2 deliberately has no separate transactions table. A transactions table introduced a second rollback
+model (per-transaction baselines vs the rollout baseline) that conflicted with §9 in earlier drafts. Rollout +
+audit already capture every transaction: each stage advance and each rollback is an audit row with metrics.
+Adding a table would add confusion without adding provability.
+5   Identity, Bucketing & Cohort
+Deterministic bucketing; cohort size is measured, never hardcoded.
+5.1   Bucket Formula — Single Implementation
+Bucket formula (normative)
+bucket = int(SHA256(flag_name + ':' + identity).hexdigest(), 16) % 100
+# Pick ONE mod method in code, document it, use it everywhere.
+# Do NOT mix two mod methods across services.
+FR-5.1 — One shared function
+One shared function bucket_for(flag_name, identity) used by controller, traffic generator, and
+cohort endpoint. No second implementation. Two implementations that disagree by even 1% silently expose
+the wrong cohort.
+FR-5.2 — Missing identity fails safe
+Identity header X-Identity: user-042. Missing / empty / malformed identity → treated as baseline (not
+cohort), logged as missing_identity, counted in baseline metrics. MUST NOT crash, MUST NOT default
+to cohort. Unknown identity sees old code, not new code.
+FR-5.3 — Demo identity set
+Demo allowlist: user-000 … user-199. Unknown identities outside the demo are still bucketed
+deterministically, but cohort preview only enumerates the 200 demo identities.
+
+
+=== PAGE 12 ===
+FlagPilot  —  Software Requirements Specification
+v2.2    FINAL
+Confidential    Local demonstration deployment only    See §11 for security scope
+Page 12
+5.2   Cohort Verification — Measured, Never Hardcoded
+FR-5.4 — Cohort endpoint [DEMO]
+GET /cohort/{flag}?stage=10 → { flag, threshold: 10, matching_identities:
+<measured>, total_identities: 200, sample_identities: [...] }
+FR-5.5 — Never hardcode 20/200
+200 identities at threshold 10 yield approximately 20, not exactly 20. The endpoint MUST evaluate the bucket
+formula for all 200 demo identities and return the actual count.
+FR-5.6 — Three numbers, never conflated
+UI + API MUST show three distinct, labelled numbers: (a) Segment threshold = rule (bucket < 10); (b) Actual
+demo cohort = matching / 200; (c) Real exposure = cohort requests / total requests in the current stage
+window. A judge counting 23 identities when the UI claims 20 will — rightly — distrust the demo.
+FR-5.7 — Preview before start
+The cohort endpoint works before a rollout starts (preview) and during a rollout (live threshold).
+6   Rollout Engine
+PENDING start, poll loop, stages, pause, concurrency, and idempotency.
+6.1   Start — Validation Is the Gate [FIXED in v2.2 — C4, I1]
+FR-6.1 — Start endpoint [DEMO]
+POST /rollout/start { flag, stages, dwell_sec, error_limit, p95_threshold_ms,
+min_requests_per_stage, required_consecutive_failures }
+FR-6.2 — Validation — all must pass or 400/409/422 [FIXED in v2.2 — C4]
+Stages non-empty, strictly increasing, each 1–100; dwell_sec ≥ 10; error_limit in (0, 1);
+p95_threshold_ms > 0; min_requests_per_stage ≥ 1; required_consecutive_failures ≥ 1.
+Flag exists (404 if not). Baseline snapshot exists (422 if not). Active-rollout check (normative): if any
+rollout for the same flag is in PENDING, RUNNING, PAUSED, PAUSED_NEEDS_TRAFFIC, or
+ROLLBACK_IN_PROGRESS → 409. The check MUST run inside the same BEGIN IMMEDIATE transaction
+that inserts the new rollout, so two concurrent starts cannot both pass the check. Without PENDING and
+ROLLBACK_IN_PROGRESS in the set, a second start could slip in during the PENDING window or during a
+rollback — two writers fighting over one threshold.
+FR-6.3 — PENDING until Flagsmith mutation + verification succeed [FIXED in v2.2 — I1]
+On start: (1) freeze baseline_json (if not already frozen), set stage 0, stage_started_at = now,
+consecutive_failures = 0, status = PENDING, log ROLLOUT_STARTED_PENDING. (2) Set the
+Flagsmith threshold to stages[0]. (3) GET-verify: Flagsmith threshold == stages[0] and default ==
+baseline default. (4) Only on verification success → status = RUNNING, log ROLLOUT_STARTED. On any
+failure in (2)–(3): status stays PENDING, the flag is left as found, an error is returned, and the rollout is
+retryable via POST /rollout/retry-start (same idempotency key) or abandonable via POST
+/rollout/cancel (PENDING only → FAILED). A rollout MUST NOT claim RUNNING before Flagsmith is
+verified. A PENDING rollout still blocks a new start for the same flag (§6.2) until it is retried to RUNNING or
+cancelled to FAILED — otherwise the PENDING gap is the C4 loophole.
+
+
+=== PAGE 13 ===
+FlagPilot  —  Software Requirements Specification
+v2.2    FINAL
+Confidential    Local demonstration deployment only    See §11 for security scope
+Page 13
+6.2   Poll Loop — The Heartbeat
+FR-6.4 — Tick every 10 s
+Engine ticks every 10 s (POLL_INTERVAL_SEC=10). Each tick, for each RUNNING rollout: (1) fetch metrics
+for the current stage window, (2) compute the health verdict (§7), (3) apply the decision table (§9.1), (4) persist
+state + audit in one DB transaction. PENDING rollouts are NOT ticked (they await retry-start);
+ROLLBACK_IN_PROGRESS rollouts are ticked by the rollback recovery loop (§9.6), not the normal stage
+loop.
+FR-6.5 — Tick idempotency
+Re-running the same tick (e.g. after a crash mid-tick) MUST NOT double-advance or double-count failures.
+Guard: a tick processes a rollout only if updated_at < tick_start, or via a per-tick idempotency key (see
+§6.6).
+6.3   Stage Advance — Dwell-Consistent [FIXED in v2.2 — C1]
+FR-6.6 — Advance only on evidence
+Advance only if: verdict PASS + dwell expired (now − stage_started_at − paused_total_sec ≥
+dwell_sec) + cohort_requests_in_window ≥ min_requests_per_stage. On advance: set the
+Flagsmith threshold to the next stage, verify by GET, set stage_started_at = now, reset
+consecutive_failures = 0, log STAGE_ADVANCE. If the Flagsmith set fails, stay in the current stage, log
+STAGE_ADVANCE_FAILED, retry next tick. MUST NOT advance in the DB without advancing in Flagsmith —
+DB and Flagsmith must agree.
+FR-6.7 — Completion
+Final stage (100) + PASS + dwell expired → COMPLETED. Set status COMPLETED, log
+ROLLOUT_COMPLETED. The flag stays at 100%. No further auto-action.
+Dwell arithmetic — read this before writing the demo
+Dwell is measured in seconds from stage start, excluding pauses. With POLL_INTERVAL_SEC=10, a 15 s
+dwell is first observable as expired on the tick at ≥ 20 s after stage start (the tick at 10 s sees 10 s < 15 s; the
+tick at 20 s sees 20 s ≥ 15 s). §13.3 budgets the demo on observable dwell (20 s), not nominal dwell (15 s).
+That is the C1 fix: the demo timeline uses the time the engine can actually act, not the time the spec wishes it
+could.
+6.4   PAUSED_NEEDS_TRAFFIC — Fully Defined
+FR-6.8 — Enter pause
+If at dwell expiry cohort_requests_in_window < min_requests_per_stage → RUNNING →
+PAUSED_NEEDS_TRAFFIC. In this state: (a) dwell timer PAUSES — record pause_started_at, do NOT
+reset stage_started_at; (b) health checks PAUSE — no PASS/FAIL counted, consecutive_failures
+frozen; (c) dashboard shows “Waiting for traffic: X / N cohort requests”.
+FR-6.9 — Auto-resume
+When cohort_requests ≥ min, transition → RUNNING, add paused_total_sec += now −
+pause_started_at, clear pause_started_at, extend effective dwell by the paused duration. Manual
+POST /rollout/resume also allowed (same effect).
+
+
+=== PAGE 14 ===
+FlagPilot  —  Software Requirements Specification
+v2.2    FINAL
+Confidential    Local demonstration deployment only    See §11 for security scope
+Page 14
+FR-6.10 — Two pause states, two resume rules
+Manual PAUSED requires manual resume; auto PAUSED_NEEDS_TRAFFIC auto-resumes. Distinct
+statuses, distinct resume rules. Do not merge them.
+6.5   Manual Controls
+FR-6.11 — Pause / resume / retry-start / cancel
+POST /rollout/pause { flag } → PAUSED (RUNNING only). POST /rollout/resume →
+RUNNING (PAUSED / PAUSED_NEEDS_TRAFFIC only). POST /rollout/retry-start { flag } →
+re-attempts FR-6.3 steps (2)–(4) for a PENDING rollout (same idempotency key). POST /rollout/cancel
+{ flag } → PENDING → FAILED (PENDING only). Any of these on a disallowed status → 409.
+6.6   Concurrency & Idempotency — The Loophole Section
+FR-6.12 — Single writer
+One controller instance. An engine tick holds a DB-level lock (SQLite BEGIN IMMEDIATE) for the rollout it is
+processing. Concurrent API calls for the same flag wait or get 409 — never interleave. The FR-6.2
+active-check + insert are one transaction (see §6.1).
+FR-6.13 — Idempotency keys
+Clients MAY send an Idempotency-Key header on POST /rollout/start, /rollback/panic,
+/rollback/kill. The server stores key + result. A replayed request with the same key returns the original
+result and does NOT re-execute. Webhook dedup uses the §10.1 dedup key. Restart reconciliation uses
+rollout_id + 'restart'. Double-clicking Kill, a double-delivered webhook, and a double restart are all
+real — without keys, each could double-apply.
+FR-6.14 — Out-of-order webhook
+A webhook carries Flagsmith's updated_at. If it is older than the last known Flagsmith timestamp for that
+flag, ignore it (stale). Log WEBHOOK_STALE. Never roll state backwards.
+6.7   Rollout Statuses
+PENDING, RUNNING, PAUSED, PAUSED_NEEDS_TRAFFIC, ROLLBACK_IN_PROGRESS,
+ROLLED_BACK, COMPLETED, FAILED, KILLED. Rollback statuses are defined in §9. No other statuses.
+The UI must handle all nine. Active = PENDING, RUNNING, PAUSED, PAUSED_NEEDS_TRAFFIC,
+ROLLBACK_IN_PROGRESS (blocks a new start). Terminal = COMPLETED, FAILED, ROLLED_BACK,
+KILLED. Of the terminal states, only KILLED blocks a new rollout until the flag is human-re-enabled (§9.2).
+7   Health Gate
+OR-gate, consecutive failures, and the per-stage metrics window.
+Revoked — the v1.x AND-gate
+The v1.x condition error_rate > threshold AND p95 > threshold is revoked and MUST NOT
+appear anywhere in code, tests, or docs. With AND, errors at 25% with normal latency would NOT roll back.
+That defeats the purpose of FlagPilot.
+
+
+=== PAGE 15 ===
+FlagPilot  —  Software Requirements Specification
+v2.2    FINAL
+Confidential    Local demonstration deployment only    See §11 for security scope
+Page 15
+7.1   OR-Gate — Normative Formula
+Health gate — OR (normative)
+error_failed   = (cohort_error_rate  > error_limit)
+latency_failed = (cohort_p95_ms      > p95_threshold_ms)
+health_failed  = error_failed OR latency_failed
+health_verdict = FAIL if health_failed else PASS
+FR-7.1 — Truth table — all must hold
+Errors 25% + p95 200 ms → FAIL (error).   Errors 1% + p95 5000 ms → FAIL (latency).   Errors 1% + p95 200
+ms → PASS.   Errors 25% + p95 5000 ms → FAIL (both).
+FR-7.2 — Defaults, frozen at start
+Defaults: error_limit = 0.05 (5%), p95_threshold_ms = 800,
+required_consecutive_failures = 2. Overridable per rollout at start; NOT changeable mid-rollout
+(changing thresholds mid-rollout would rewrite history — 409 if attempted).
+7.2   Consecutive Failures
+FR-7.3 — Policy on the combined verdict
+1× FAIL → log HEALTH_FAIL, stay in stage, consecutive_failures = 1, dashboard shows warning +
+failing signal. 2× consecutive FAIL → rollback per §9. Any PASS → consecutive_failures = 0.
+PAUSED_NEEDS_TRAFFIC freezes the counter (§6.4).
+FR-7.4 — Counter survives restarts
+The counter is persisted in the DB, not in memory. A crash between FAIL 1 and FAIL 2 MUST NOT lose FAIL
+1.
+7.3   Failure Reason — Always Named
+FR-7.5 — Name the failing signal [DEMO]
+Every verdict records { verdict, failed_signals: ['error_rate' | 'p95' | both],
+error_rate, error_limit, p95_ms, p95_threshold_ms, cohort_requests, stage }. The
+dashboard MUST display the failing signal, e.g. “FAILED: error_rate 25% > 5%”. A bare “FAILED” is not
+acceptable — without the signal, a reviewer cannot tell OR from AND.
+7.4   Metrics Window — Per-Stage Only
+FR-7.6 — Window filter — NORMATIVE
+Metrics queries MUST filter WHERE rollout_id = ? AND stage = ? AND created_at >=
+stage_started_at (effective, i.e. stage_started_at + paused_total_sec). Cumulative metrics
+MUST NOT be used. Stage 1 errors MUST NOT poison Stage 2.
+FR-7.7 — Zero data is NOT a PASS
+If cohort_requests_in_window = 0, the verdict is NOT PASS — it is INSUFFICIENT_DATA, which
+leads to PAUSED_NEEDS_TRAFFIC at dwell expiry, not a silent PASS. PASS with zero data would advance
+a rollout with no evidence. That is fail-open.
+FR-7.8 — Cohort decides; baseline is context
+Metrics are cohort-only for the verdict. Baseline metrics are computed and displayed for context, never used in
+the verdict.
+
+
+=== PAGE 16 ===
+FlagPilot  —  Software Requirements Specification
+v2.2    FINAL
+Confidential    Local demonstration deployment only    See §11 for security scope
+Page 16
+7.5   What Counts as an Error?
+ Error = request status in {500, 502, 503, 504, timeout} OR simulator-marked error. 4xx is NOT a cohort
+error — it reflects bad test input, not bad flag code.
+ Latency = end-to-end milliseconds as recorded by the traffic generator. Both definitions are fixed; do not
+change them mid-rollout.
+8   Traffic & Simulation
+Cohort-aware traffic with proven capacity, so the demo never starves.
+8.1   Cohort-Aware Traffic — The Demo Must Not Starve
+FR-8.1 — Cohort-aware endpoint [DEMO — CORRECTED]
+GET /generate-traffic?cohort_requests=40&baseline_requests=40 → {
+cohort_requests_generated, baseline_requests_generated, total, stage, threshold }
+FR-8.2 — How it works
+The generator computes bucket locally (same function, §5.1), picks identities with bucket < threshold for
+cohort traffic, and bucket ≥ threshold for baseline. It MUST NOT rely on random sampling — at 10%, 50
+random requests yield ~5 cohort requests, not 30. Random traffic would starve Stage 10 and stall the demo in
+PAUSED_NEEDS_TRAFFIC.
+FR-8.3 — Legacy parameter
+Legacy ?total=50 still works but is deprecated for demo use. The demo script MUST use the
+cohort_requests form.
+FR-8.4 — Capacity — requests are not unique identities [FIXED in v2.2 — I4]
+Normative capacity rule: cohort_requests counts requests, not unique identities. The generator satisfies
+any cohort_requests ≤ 10,000 per call by cycling the matching demo identities in round-robin order
+(e.g. 40 cohort requests at threshold 10 from ~20 matching identities = each matching identity used ~2×, in a
+deterministic order). Each generated request is logged as a separate row in requests with its own
+created_at and latency_ms. Why cycling is correct: the metrics that matter (error rate, p95) are
+per-request, not per-identity. Reusing identities does not inflate the cohort — it generates more evidence
+about the same cohort. Cap: cohort_requests > 10,000 or baseline_requests > 10,000 per call
+→ 400. What the generator MUST NOT do: silently return fewer requests than asked for. If it cannot
+generate the requested count (e.g. zero matching identities), it returns 422 with { error:
+'no_matching_identities' }, never a short count. The demo needs 40 cohort requests; capacity is
+10,000 — the demo is 250× inside capacity.
+FR-8.5 — One metrics pipeline
+Every generated request logs identity, bucket, is_cohort, stage, status, latency_ms, created_at into
+the requests table. This log IS the metrics source. No second metrics pipeline.
+FR-8.6 — Tag at generation time
+The generator MUST respect the current stage / threshold at generation time. If a rollout advances
+mid-generation, requests are tagged with the stage / threshold they were generated under. Do not retag old
+requests.
+
+
+=== PAGE 17 ===
+FlagPilot  —  Software Requirements Specification
+v2.2    FINAL
+Confidential    Local demonstration deployment only    See §11 for security scope
+Page 17
+8.2   Error & Latency Simulators
+FR-8.7 — Error simulator
+POST /simulate/errors { flag, error_rate: 0.25, duration_sec: 60 } → {
+active_until }. Makes cohort requests fail at the given rate for the duration. Affects cohort only —
+baseline stays clean, so the reviewer can see the contrast.
+FR-8.8 — Simulator expiry & exclusivity
+One active simulation per flag at a time. Starting a second → 409. The simulator MUST auto-expire at
+active_until; a stuck simulator would poison all future stages. Expiry is enforced by a timestamp check on
+every request, not by a background timer that could die.
+FR-8.9 — Latency simulator (optional)
+POST /simulate/latency { flag, p95_ms: 5200, duration_sec: 60 }. Same expiry + 409
+rules. Demo §13 uses the error simulator first; the latency simulator is the second OR proof if time allows —
+do not run both simultaneously.
+8.3   Traffic Rate & Safety
+The generator MUST NOT flood Flagsmith: it generates requests against the controller's local evaluation
+(bucket function), not against Flagsmith per request. Flagsmith is called only on threshold changes +
+verification GETs. Thousands of Flagsmith calls per demo would be slow, rate-limited, and unauditable.
+9   Rollback — Panic vs Kill
+Verified, reconcilable, crash-safe rollback. Not atomic — and this document does not claim otherwise.
+Flagsmith offers no transaction API. v2.2 therefore does not claim atomic rollback. It claims verified,
+reconcilable, crash-safe rollback: every step logged, final state verified by GET, failures retried, restarts
+re-restore and re-verify (§9.6).
+9.1   Decision Table — Normative
+This table is the contract. If code and this table disagree, the table wins (see §2.4).
+Situation
+Action
+Target state
+Audit action
+PASS, dwell not expired
+Stay in stage
+RUNNING
+HEALTH_PASS
+PASS, dwell expired, cohort ≥ min
+Advance to next stage
+RUNNING (next stage)
+STAGE_ADVANCE
+PASS, dwell expired, cohort < min
+Pause for traffic
+PAUSED_NEEDS_TRA
+FFIC
+PAUSED_NEEDS_
+TRAFFIC
+1× FAIL (OR-gate)
+Warn, stay, counter = 1
+RUNNING
+HEALTH_FAIL +
+failed_signals
+2× FAIL, prior safe stage exists
+Auto Panic
+ROLLBACK_IN_PROG
+RESS → VERIFIED
+AUTO_PANIC
+2× FAIL, no prior safe stage
+Auto Kill
+ROLLBACK_IN_PROG
+RESS → VERIFIED
+AUTO_KILL
+Operator clicks Panic
+Panic to last safe stage
+ROLLBACK_IN_PROG
+RESS → VERIFIED
+HUMAN_PANIC
+
+
+=== PAGE 18 ===
+FlagPilot  —  Software Requirements Specification
+v2.2    FINAL
+Confidential    Local demonstration deployment only    See §11 for security scope
+Page 18
+Situation
+Action
+Target state
+Audit action
+Operator clicks Kill
+Kill to OFF
+ROLLBACK_IN_PROG
+RESS → VERIFIED
+HUMAN_KILL
+Verification GET fails after restore
+Re-restore + re-verify —
+do NOT claim success
+ROLLBACK_IN_PROG
+RESS / FAILED
+ROLLBACK_VERI
+FICATION_FAILED
+Crash / restart mid-rollout
+Reconcile, re-restore +
+verify
+FAILED + ROLLBACK_
+IN_PROGRESS
+RESTART_RECO
+NCILIATION
+Rule. Panic is preferred whenever a safe stage exists. Kill is used only when there is no safe stage, or when
+a human explicitly chooses Kill.
+9.2   Panic vs Kill Semantics [FIXED in v2.2 — C2]
+Panic
+Kill
+Target
+Last safe stage (e.g. 25% → 10%)
+OFF: threshold 0, default OFF, overrides cleared
+Flag after
+ON for a safe subset
+OFF for everyone
+Requires
+reason?
+No (optional note)
+Yes — reason, min 3 chars, else 400
+Terminal?
+No — ROLLED_BACK does NOT block a new
+rollout. A new rollout can start after
+ROLLED_BACK (subject to §6.2).
+Yes — KILLED blocks a new rollout until a
+human re-enables the flag (sets default ON or
+otherwise restores it outside FlagPilot, then
+snapshots a new baseline).
+Auto-trigger
+Yes — on 2× FAIL with a safe stage
+Yes — on 2× FAIL with no safe stage
+Why ROLLED_BACK is not terminal-as-a-blocker: Panic returns the flag to a proven safe state. There is
+nothing unsafe about starting a new rollout from there — the new rollout re-snapshots a baseline and
+re-proves each stage. Treating ROLLED_BACK as a blocker would make Auto-Panic a dead end and would
+force the demo to use a fresh flag for every Panic, which is exactly the C2 trap. KILLED is different: the flag is
+OFF and there is no safe exposed state to build on, so a human must deliberately re-enable it first.
+9.3   Rollback Procedure — Five Steps, Every Time
+1.  Enter. Set status = ROLLBACK_IN_PROGRESS, rollback_status = IN_PROGRESS,
+rollback_target = last safe stage OR OFF, rollback_reason recorded. Persist before any
+Flagsmith call. A crash after this step is recoverable — restart sees IN_PROGRESS and runs §9.6. A
+crash before it would lose the rollback intent.
+2.  Restore in order — idempotent steps. (1) flag default = target default, (2) segment rules / threshold
+= target threshold, (3) overrides = target overrides (clear for Kill; restore baseline overrides for Panic).
+Each is a separate Flagsmith call. Each step is idempotent: setting the same value twice has the same
+effect as setting it once. This is what makes §9.6 safe — re-running the restore cannot corrupt state.
+3.  Log each step. RESTORE_STEP: flag_default OK | segment_rules OK | overrides
+FAILED — reason. A failed step → retry that step up to 3× with backoff, then continue to verification.
+Do NOT abort verification because one step failed — verification is what tells you the truth.
+4.  Verify by GET — NORMATIVE. GET the flag from Flagsmith. Is default = target default? Is threshold
+= target threshold? Are overrides = target overrides? If YES → rollback_status = VERIFIED, rollout
+status = ROLLED_BACK / KILLED, log ROLLBACK_VERIFIED. If NO → rollback_status = FAILED,
+log ROLLBACK_VERIFICATION_FAILED, and go to §9.6: re-restore, then re-verify, on each subsequent
+poll tick until verified or an operator intervenes. NEVER mark success without GET verification.
+
+
+=== PAGE 19 ===
+FlagPilot  —  Software Requirements Specification
+v2.2    FINAL
+Confidential    Local demonstration deployment only    See §11 for security scope
+Page 19
+5.  Reconcile on restart. Any rollout in ROLLBACK_IN_PROGRESS resumes at §9.6, not at Step 1.
+The idempotency key prevents double-restore accounting (the restore itself is idempotent, so re-running
+it is safe even if the key is lost).
+9.4   What “Last Safe Stage” Means
+Last safe stage = the highest stage that completed its dwell with a PASS verdict and was verified in
+Flagsmith. Stage 10 is safe only if it completed. If Stage 10 itself failed twice, there is no safe stage → Auto
+Kill, not Auto Panic. Do not treat “the stage we started at” as safe — treat “the stage we proved safe” as safe.
+9.5   Rollback API
+ POST /rollback/panic { flag } → { status: ROLLBACK_IN_PROGRESS }. Valid from
+RUNNING / PAUSED / PAUSED_NEEDS_TRAFFIC only; else 409. Idempotency-Key supported.
+ POST /rollback/kill { flag, reason } → { status: ROLLBACK_IN_PROGRESS }.
+Reason required. Valid from the same states. The UI polls GET /rollout/{flag}/status until
+rollback_status = VERIFIED before showing “Rolled back”.
+Why Panic / Kill are asynchronous
+They return IN_PROGRESS immediately and the UI polls. Synchronous rollback would time out if Flagsmith is
+slow, and the UI would not know whether it succeeded. Async + poll + verification is the correct pattern.
+9.6   Crash-Safe Rollback Recovery [FIXED in v2.2 — C3]
+This section closes the C3 loophole. In v2.1, restart recovery only verified — if Flagsmith was left
+half-restored (e.g. default restored but threshold not), verification would fail forever with no path to repair. In
+v2.2, recovery re-restores, then verifies, in a loop.
+Crash point
+State on restart
+Recovery action
+Before Step 1 (Enter)
+Rollout still RUNNING / PAUSED,
+no ROLLBACK_IN_PROGRESS
+Normal restart reconciliation (§3.3): mark FAILED,
+restore baseline via §9.3.
+During Step 2 (Restore)
+— after 1 of 3 calls
+ROLLBACK_IN_PROGRESS,
+rollback_status =
+IN_PROGRESS, Flagsmith
+partially restored
+§9.6 loop: re-run all three restore steps (idempotent),
+log each RESTORE_STEP, then GET-verify. Partial
+state is overwritten by the full restore — it cannot
+survive.
+During Step 4 (Verify)
+— restore done, verify
+not yet run
+ROLLBACK_IN_PROGRESS,
+Flagsmith fully restored but
+unverified
+§9.6 loop: re-run restore (no-op, idempotent), then
+GET-verify → VERIFIED.
+After VERIFIED, before
+status persisted
+ROLLBACK_IN_PROGRESS,
+rollback_status =
+IN_PROGRESS, Flagsmith
+already correct
+§9.6 loop: GET-verify succeeds on the first attempt →
+VERIFIED. No duplicate restore accounting
+(idempotency key + verify-first shortcut).
+FR-9.6 — Rollback recovery loop [FIXED in v2.2 — C3]
+On every poll tick while a rollout is in ROLLBACK_IN_PROGRESS: (1) GET-verify against
+rollback_target. If verified → VERIFIED, done. (2) If not verified → re-run the three restore steps
+(idempotent, each logged), then GET-verify again. (3) Repeat on subsequent ticks until verified or an operator
+intervenes (operator may cancel via POST /rollback/cancel → FAILED, with reason, after which a
+human must fix Flagsmith manually and snapshot a new baseline). The loop MUST NOT give up silently after
+N attempts — it retries until verified or explicitly cancelled. The dashboard MUST show rollback_status
+and the last RESTORE_STEP result while the loop is running, so a stuck rollback is visible, not hidden.
+
+
+=== PAGE 20 ===
+FlagPilot  —  Software Requirements Specification
+v2.2    FINAL
+Confidential    Local demonstration deployment only    See §11 for security scope
+Page 20
+Self-check — is re-restore safe? Yes, because each restore step is idempotent (§9.3 Step 2). Re-setting
+default OFF when it is already OFF, re-setting threshold 10 when it is already 10, and re-clearing overrides
+when they are already clear are all no-ops in Flagsmith. The only non-idempotent risk would be a restore
+step that toggles — no step toggles. If a future Flagsmith API introduces a toggle-style call, it MUST NOT be
+used in restore without an SRS amendment.
+10   API Contract
+Endpoints, webhook dedup (exact), pagination, and versioning.
+Method & Path
+Purpose
+Key rules
+GET /health
+Liveness
+200 { status: ok, version, db: ok }. No
+auth, localhost only.
+GET /flags
+List flags
+From Flagsmith + local status.
+POST /flags
+Create flag
+Default OFF. Snapshot baseline immediately.
+GET
+/cohort/{flag}?stage=N
+Measured cohort
+Returns the measured matching count, never
+hardcoded. §5.
+POST /rollout/start
+Start rollout
+Validation §6.1. Errors 400 / 404 / 409 / 422.
+Idempotency-Key.
+POST /rollout/retry-start
+Retry a PENDING start
+§6.1. Same idempotency key. PENDING only, else
+409.
+POST /rollout/cancel
+Cancel a PENDING
+start
+PENDING → FAILED. PENDING only, else 409.
+GET
+/rollout/{flag}/status
+Current status
+Stage, verdict, counters, rollback_status,
+failed_signals, stage window.
+POST /rollout/pause
+Manual pause
+RUNNING only, else 409.
+POST /rollout/resume
+Resume
+PAUSED / PAUSED_NEEDS_TRAFFIC only.
+POST /rollback/panic
+Panic
+§9.5. Idempotency-Key.
+POST /rollback/kill
+Kill
+§9.5. Reason required.
+POST /rollback/cancel
+Cancel a stuck rollback
+ROLLBACK_IN_PROGRESS → FAILED, reason
+required. Human must then fix Flagsmith manually.
+POST /webhook/flagsmith
+Webhook intake
+Dedup by §10.1 key, stale check, triggers poll, never
+changes state.
+GET /generate-traffic
+Cohort-aware traffic
+?cohort_requests=N&baseline_requests=N.
+§8.
+POST /simulate/errors
+Error simulator
+§8.2. 409 if already active. Auto-expires.
+POST /simulate/latency
+Latency simulator
+§8.2. Optional.
+GET /audit/{flag}
+Audit
+Paginated, newest first. ?limit & ?cursor.
+Error contract (all endpoints): 400 = validation  ·  404 = unknown flag / rollout  ·  409 = conflict (already active)
+ ·  422 = missing baseline snapshot / no matching identities. Body always { error, detail }.
+
+
+=== PAGE 21 ===
+FlagPilot  —  Software Requirements Specification
+v2.2    FINAL
+Confidential    Local demonstration deployment only    See §11 for security scope
+Page 21
+10.1   Webhook — Optimisation, Never Authority [FIXED in v2.2 — I5]
+FR-10.1 — Webhook dedup key — exact definition [FIXED in v2.2 — I5]
+For each incoming webhook payload, compute dedup_key as follows, in order: (1) if the payload (top level, or
+under data) has a non-empty string field event_id → dedup_key = 'event:' + event_id. (2) Else if it
+has a non-empty string field id → dedup_key = 'id:' + id. (3) Else → dedup_key = 'hash:' +
+SHA256(canonical_json(payload)), where canonical_json = JSON with keys sorted recursively, no
+whitespace, UTF-8, and with the fields received_at, timestamp, and delivery_id removed before
+hashing (those fields differ per delivery of the same event and would defeat dedup). Store dedup_key +
+received_at in the webhook_events in-memory set + DB table (same schema as audit dedup:
+dedup_key TEXT UNIQUE). If the key already exists → return { received: true, deduped: true }
+without re-processing. If new → insert, then process (trigger a poll tick). Retention: keep dedup keys for 24 h,
+then delete — a redelivery after 24 h is treated as new, which is safe because processing only triggers a poll
+tick and never mutates state.
+ The webhook MUST: (1) dedup by the §10.1 key; (2) reject stale events (timestamp < last known); (3)
+trigger an immediate poll tick; (4) NEVER mutate rollout state directly. A replayed, forged, or out-of-order
+webhook cannot advance, pause, or roll back a rollout.
+ Response: { received: true, deduped: bool }. Always 200 for well-formed payloads (even
+deduped) — returning 4xx would cause Flagsmith to retry and amplify duplicates.
+Webhook dedup key — normative pseudocode
+def dedup_key(payload):
+    for field in ('event_id', 'id'):
+        v = payload.get(field) or payload.get('data', {}).get(field)
+        if isinstance(v, str) and v.strip():
+            return f"{field}:{v.strip()}"
+    cleaned = strip_delivery_fields(payload)  # remove received_at/timestamp/delivery
+_id
+    canonical = json.dumps(cleaned, sort_keys=True, separators=(',', ':'), ensure_asc
+ii=False)
+    return 'hash:' + hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+10.2   Pagination & Limits
+ Audit: ?limit=50 (max 200) & cursor=. Requests log: not exposed in bulk (demo scale only); the
+dashboard uses the aggregated metrics endpoint (§12). All list endpoints cap limit to prevent abuse on
+localhost.
+10.3   Versioning
+The API is unversioned in v2.2 (single demo client). Breaking changes require a new SRS version, not a
+silent change. Dashboard and controller are deployed together from the same commit — version mismatch is
+a startup failure, not a runtime negotiation.
+11   Security, Configuration & Deployment
+Localhost-only by design — and honestly labelled as such.
+
+
+=== PAGE 22 ===
+FlagPilot  —  Software Requirements Specification
+v2.2    FINAL
+Confidential    Local demonstration deployment only    See §11 for security scope
+Page 22
+11.1   Security — Local Demo Only
+NFR-S1 — Honest scope label
+This is a local demonstration deployment, not production-ready access control. No auth, no TLS, no
+multi-tenancy in v2.2. This sentence MUST appear in the README.
+NFR-S2 — Bind to localhost only
+All host ports MUST bind to 127.0.0.1 only. Never 0.0.0.0, never bare 8000:8000. Applies to controller,
+dashboard, and Flagsmith. Why? No-auth + LAN-exposed = anyone on the network can Kill your flag.
+NFR-S3 — Secrets
+The Flagsmith API key lives only in .env / Docker secrets. Never in frontend code, never committed, never
+logged. .env is gitignored. Startup MUST NOT log the key (log only “key present: yes/no”).
+NFR-S4 — Input validation
+No user-provided SQL, no shell execution of user input, no eval of flag names. Flag names validated:
+^[a-z0-9][a-z0-9_-]{0,63}$. Invalid → 400. This closes injection via flag name / reason / identity.
+NFR-S5 — Kill / Panic are localhost-only
+Kill / Panic are localhost-only by virtue of NFR-S2. Document as demo-only.
+11.2   Performance & Reliability
+ID
+Requirement
+NFR-P1
+Poll tick ≤ 10 s. Health verdict < 500 ms for 10k requests. Dashboard polls status every 2 s.
+NFR-P2
+Restart reconciliation ≤ 30 s per rollout. No stuck RUNNING after restart.
+NFR-P3
+Rollback recovery loop retries until VERIFIED or explicitly cancelled (§9.6). Never silent success.
+NFR-P4
+Single controller instance. No horizontal scaling (see §1.3).
+11.3   Portability
+ID
+Requirement
+NFR-R1
+Python deps pinned (requirements.txt with ==). Flagsmith pinned + locked (§2.1, §2.2). Fresh
+docker compose up on a clean machine MUST reproduce the demo.
+NFR-R2
+Fail loudly on startup if env is missing. Do NOT fake metrics, cohort counts, or verdicts.
+NFR-R3
+One poll interval: 10 s everywhere. No 30 s variant.
+11.4   Configuration — Single Source
+All tunables come from environment; defaults are listed in Appendix A. No hardcoded thresholds in code that
+differ from .env.example. If a value is in code, it MUST be in .env.example in the same PR. Dwell,
+thresholds, min_requests, and consecutive failures are per-rollout (set at start) — env provides defaults
+only. The demo dwell (15 s) is passed as a rollout parameter, not as an env override — env default remains
+60 s.
+
+
+=== PAGE 23 ===
+FlagPilot  —  Software Requirements Specification
+v2.2    FINAL
+Confidential    Local demonstration deployment only    See §11 for security scope
+Page 23
+12   Observability & Audit
+What the dashboard shows, what the logs record, and what counts as proof.
+FR-12.1 — Audit content
+Every decision logs: timestamp, flag, stage, actor, source, action, prev_state, new_state, reason,
+metrics_snapshot_json, idempotency_key. Actor and source MUST be one of the pairs in §12.1.
+12.1   Audit Actor / Source Mapping [FIXED in v2.2 — I6]
+Every audit row carries exactly one actor and one source from this table. The pair, not either field alone, is
+the meaning: the same action (e.g. a Panic) can be HUMAN or AUTO, and the audit must distinguish them. If
+code cannot determine the pair, it MUST log actor='SYSTEM', source='UNKNOWN' + a warning —
+never guess a human or auto label.
+Actor
+Source
+Means — when to use this pair
+Example actions
+HUMAN
+DASHBOARD
+A person clicked in the dashboard UI.
+ROLLOUT_STARTED, PAUSE,
+RESUME, HUMAN_PANIC,
+HUMAN_KILL, ROLLBACK_CANCEL
+HUMAN
+API
+A person (or a script acting for a person)
+called the API directly, not via the
+dashboard.
+Same as above, when called via curl /
+script
+AUTO
+ENGINE
+The controller engine acted on its own
+poll tick.
+HEALTH_PASS, HEALTH_FAIL,
+STAGE_ADVANCE, AUTO_PANIC,
+AUTO_KILL,
+PAUSED_NEEDS_TRAFFIC
+AUTO
+STARTUP
+The controller acted during startup
+reconciliation.
+RESTART_RECONCILIATION,
+RESTART_RECONCILIATION_NOOP
+SYSTEM
+WEBHOOK
+The webhook was received. Webhook
+rows record receipt/dedup only — never a
+state change.
+WEBHOOK_RECEIVED,
+WEBHOOK_DEDUPED,
+WEBHOOK_STALE
+SYSTEM
+SIMULATOR
+A simulator (error / latency) was started,
+expired, or rejected.
+SIMULATOR_STARTED,
+SIMULATOR_EXPIRED
+SYSTEM
+TRAFFIC
+Traffic was generated.
+TRAFFIC_GENERATED (one audit
+row per generate-traffic call, with
+counts)
+SYSTEM
+UNKNOWN
+Fallback only — the pair could not be
+determined. Must also log a warning.
+Any action where the caller is unknown
+FR-12.5 — Audit actor/source validation [FIXED in v2.2 — I6]
+The audit writer MUST reject (500 + log) any attempt to write an actor/source pair not in §12.1, except the
+SYSTEM/UNKNOWN fallback which is allowed but must carry a warning. The dashboard MUST display actor
++ source for every audit row (e.g. “AUTO / ENGINE — AUTO_PANIC”). A reviewer must be able to tell, from
+audit alone, whether a Panic was human or automatic.
+FR-12.2 — Dashboard
+Shows: current stage + threshold, measured cohort (not claimed), cohort vs baseline error rate + p95 for the
+current window, consecutive-failure counter, failed_signals, rollback_status, audit feed with
+actor/source.
+
+
+=== PAGE 24 ===
+FlagPilot  —  Software Requirements Specification
+v2.2    FINAL
+Confidential    Local demonstration deployment only    See §11 for security scope
+Page 24
+FR-12.3 — Logs vs audit
+Logs (stdout, structured JSON) record: startup validation, reconciliation, tick start/end, Flagsmith calls (method
++ status, never key), webhook received / deduped / stale, rollback steps, verification results. Logs are for
+debugging; audit is for proof. Do not confuse them.
+FR-12.4 — Metrics endpoint
+GET /rollout/{flag}/metrics → { stage, window_start, cohort_requests,
+cohort_error_rate, cohort_p95_ms, baseline_requests, baseline_error_rate,
+baseline_p95_ms, verdict, failed_signals }. This is what the dashboard renders. No other
+metrics shape.
+13   Demo Script (Locked)
+2 minutes 30 seconds. Dwell-consistent. Two flags. Do not improvise thresholds on camera.
+Total 150 seconds. The pre-check in §13.1 must pass before recording. Two flags are used:
+new-checkout-auto (Flag A — auto-Panic) and new-checkout-manual (Flag B — manual Panic then
+Kill). This is the C2 fix: the auto rollback on Flag A can never block the manual demo on Flag B, and each
+flag's audit is cleanly separable.
+Time
+Step
+What the reviewer sees
+0:00–0:15
+0. Setup (pre-recorded,
+shown briefly)
+Both flags OFF, baselines snapshotted, cohort preview: threshold 10,
+measured matching count (e.g. 23/200) — not claimed 20.
+0:15–0:35
+1. Flag A — Start rollout
+Start Flag A: stages 10 → 25 → 50 → 100, dwell_sec = 15,
+min_requests = 30. Generate cohort_requests=40 → ≥ 40 cohort
+requests, PASS, advance to 25% on the first tick after dwell expiry
+(observable dwell 20 s).
+0:35–1:05
+2. Flag A — OR-gate:
+error-only failure
+Enable error simulator 25%, latency normal. Dashboard: “FAILED:
+error_rate 25% > 5%”. 1st FAIL = warn. 2nd FAIL = Auto Panic to last safe
+stage (10%). Proves OR works. Flag A ends ROLLED_BACK — not
+terminal-as-a-blocker.
+1:05–1:35
+3. Flag B — Start +
+manual Panic
+Start Flag B (same params). Generate traffic, PASS, advance to 25%.
+Click Panic → back to last safe stage (10%), flag still ON,
+rollback_status = VERIFIED, audit shows HUMAN / DASHBOARD
+— HUMAN_PANIC.
+1:35–1:55
+4. Flag B — Manual Kill
+Click Kill (reason: “demo kill”) → flag OFF, threshold 0, overrides cleared,
+VERIFIED. Audit shows HUMAN / DASHBOARD — HUMAN_KILL. Flag B
+is KILLED — terminal until human re-enables.
+1:55–2:15
+5. Audit proof
+Open /audit for both flags: every step, actor/source, failed_signals,
+RESTORE_STEPs, ROLLBACK_VERIFIED. Show Flag A = AUTO /
+ENGINE vs Flag B = HUMAN / DASHBOARD. Show immutability:
+attempted UPDATE rejected by trigger.
+2:15–2:30
+6. Close
+One line: “Auto = baseline, Panic = last safe, Kill = OFF. Every decision
+audited.”
+
+
+=== PAGE 25 ===
+FlagPilot  —  Software Requirements Specification
+v2.2    FINAL
+Confidential    Local demonstration deployment only    See §11 for security scope
+Page 25
+13.1   Demo Pre-Check (10 minutes before recording)
+ Fresh docker compose up works. §3.2 verification suite passes on the pinned image. Cohort endpoint
+returns a measured count. Traffic generator returns cohort_requests_generated = 40 for
+cohort_requests=40. Error simulator triggers an OR FAIL in 2 cycles. Auto-Panic on Flag A reaches
+VERIFIED. Manual Panic + Kill on Flag B both reach VERIFIED. Audit shows correct actor/source for
+AUTO vs HUMAN. If any check fails, do NOT record — fix it, re-run the pre-check.
+13.2   Demo Failure Fallbacks
+ If Flagsmith is unreachable during the demo: show the pre-recorded audit and explain
+poll-is-source-of-truth. Do NOT fake live metrics.
+ If traffic is slow: show the PAUSED_NEEDS_TRAFFIC state honestly and explain it — it is a feature, not
+a bug.
+13.3   Dwell Budget — Why 150 Seconds Works [FIXED in v2.2 — C1]
+The v2.1 demo was impossible: it budgeted a 60 s dwell inside a 150 s video that also needed two more
+advances, a failure, a Panic, and a Kill. v2.2 budgets on observable dwell (see §6.3): nominal dwell 15 s →
+first observable expiry on the tick at 20 s. The demo therefore needs only one advance per flag (10% →
+25%) to prove advance works — it does not need to reach 100%. Reaching 100% in the demo would require
+4 × 20 s = 80 s of dwell alone, leaving no time for failure + Panic + Kill. The demo proves the mechanism
+(advance on PASS + dwell), not the full journey to 100%. The full journey is proven by test A2 + A3, not by
+the video.
+Budget item
+Seconds
+Setup + Flag A start + advance (observable dwell 20 s + traffic + ticks)
+~20
+Flag A failure: 2 FAIL cycles (2 × 10 s poll)
+~20
+Flag B start + advance + manual Panic + Kill (observable dwell 20 s + 2 ×
+rollback verification)
+~35
+Audit + close
+~35
+Buffer / narration
+~40
+Total
+150
+Rule: If the demo overruns, cut narration, never cut dwell. A demo that advances before dwell expiry proves
+the engine is broken — it is worse than a demo that runs 10 seconds long.
+14   Build Plan
+Four days, with exit criteria per day.
+Day
+Deliverable
+Exit criteria
+Day 1
+Flagsmith (pinned 2.109.0) + §3.2
+verification suite + SQLite + flags +
+bucketing + /cohort + startup validation
+§3.2 suite passes with log; cohort returns a measured count;
+bucket deterministic; missing env → loud failure; Flagsmith tag
+locked.
+
+
+=== PAGE 26 ===
+FlagPilot  —  Software Requirements Specification
+v2.2    FINAL
+Confidential    Local demonstration deployment only    See §11 for security scope
+Page 26
+Day
+Deliverable
+Exit criteria
+Day 2
+Engine + PENDING start + OR-gate +
+per-stage window +
+PAUSED_NEEDS_TRAFFIC +
+idempotency + active-check (incl.
+PENDING / ROLLBACK)
+OR tested error-only + latency-only; PENDING → RUNNING
+only after verification; second start during PENDING → 409;
+window isolation tested.
+Day 3
+Panic / Kill + crash-safe recovery (§9.6) +
+IN_PROGRESS → VERIFIED + audit
+triggers + actor/source mapping + traffic
+(cycling) + simulators + webhook dedup
+Crash-mid-rollback simulation: kill controller mid-restore,
+restart, recovery re-restores + verifies. Webhook duplicate →
+deduped. Audit shows correct actor/source.
+Day 4
+Dashboard + two-flag demo + fresh-clone
+test
+2:30 demo recorded on a clean compose up,
+dwell-consistent. No placeholders.
+15   Testing & Acceptance
+All sixteen criteria must pass. A1–A12 are unchanged; A13–A16 are the new tests for the v2.2 fixes.
+A1 — OR-gate.   Error-only → FAIL. Latency-only → FAIL. Both PASS → PASS. Dashboard names the
+failing signal.
+A2 — Traffic.   ?cohort_requests=40 yields exactly 40 cohort requests, reported accurately. Stage
+advances without PAUSED_NEEDS_TRAFFIC.
+A3 — Window.   Errors in Stage 1 do NOT affect Stage 2. Test: inject errors in Stage 1, advance, verify
+Stage 2 starts PASS with a fresh window.
+A4 — Cohort.   Cohort returns a measured count, never hardcoded 20. UI shows threshold + measured
+count + exposure separately.
+A5 — Rollback.   Kill with a simulated step failure → stays IN_PROGRESS / FAILED, retries, eventually
+VERIFIED via GET. No silent success.
+A6 — Restart.   Kill the controller mid-rollout, restart, rollout reconciles to FAILED + baseline restored, no
+stuck RUNNING.
+A7 — Audit.   UPDATE / DELETE on audit rejected. Audit contains failed_signals + RESTORE_STEPs
++ ROLLBACK_VERIFIED.
+A8 — Idempotency.   Same Idempotency-Key twice → one execution, same result. Duplicate webhook →
+deduped: true.
+A9 — Insufficient data.   Zero cohort requests at dwell expiry → PAUSED_NEEDS_TRAFFIC, NOT
+PASS.
+A10 — Reproducibility.   Fresh clone + compose up reproduces the demo. No :latest, no placeholder
+version, all ports 127.0.0.1.
+A11 — Demo.   The 2:30 video follows §13 exactly, including the OR demo, two flags, and Panic vs Kill.
+A12 — Validation.   Non-monotonic stages → 400. Second rollout for the same flag → 409. Kill without
+reason → 400. Missing identity → baseline, not crash.
+A13 — [NEW] Dwell-consistent demo [C1].   Demo rollout uses dwell_sec = 15. No stage advances
+before stage_started_at + dwell_sec (checked from audit timestamps). The video timeline
+matches §13.3.
+A14 — [NEW] PENDING start + active-check [C4, I1].   (a) Start with Flagsmith unreachable → rollout
+stays PENDING, flag untouched, retry-start succeeds after Flagsmith returns. (b) Second start while first is
+PENDING → 409. (c) Second start while first is ROLLBACK_IN_PROGRESS → 409. (d) Concurrent
+
+
+=== PAGE 27 ===
+FlagPilot  —  Software Requirements Specification
+v2.2    FINAL
+Confidential    Local demonstration deployment only    See §11 for security scope
+Page 27
+double-start (two parallel requests) → exactly one succeeds, the other gets 409.
+A15 — [NEW] Crash-safe rollback recovery [C3].   Kill the controller after the 1st of 3 restore calls
+(simulated by a test hook / by killing mid-rollback). Restart. Recovery re-runs all 3 restore steps (logged),
+then GET-verifies → VERIFIED. Flagsmith ends exactly at the rollback target, not partially restored.
+Repeat the test with a crash after restore but before verify → same result.
+A16 — [NEW] Pin + segment + dedup + actor/source + capacity [I2–I6].   (a) §3.2 suite passes on
+2.109.0 with log. (b) Traffic: cohort_requests=1000 returns exactly 1000 (cycling). (c) Webhook:
+same payload delivered twice → second returns deduped: true; same event with delivery fields
+changed → still deduped; payload with no event_id/id → hash dedup works. (d) Audit: Auto-Panic row =
+AUTO / ENGINE; Human-Panic row = HUMAN / DASHBOARD; webhook row = SYSTEM / WEBHOOK;
+an invalid actor/source write is rejected.
+16   Risks, Loopholes & Self-Review
+Every design choice tested: is it better, or does it open a new failure mode?
+This section is the self-review the brief asked for. For each choice: is it better, or does it open a loophole? If a
+loophole remains, it is named here with its mitigation or its accepted residual risk.
+Risk / Loophole
+Is the v2.2 choice better?
+Mitigation / Residual
+AND-gate masked failures
+Yes — OR is strictly better.
+No downside.
+OR + named failed_signals + test A1.
+Random traffic starves
+cohort
+Yes — cohort-aware
+generator is strictly better.
+FR-8.2 + A2. Residual: none for demo.
+Cumulative metrics poison
+stages
+Yes — per-stage window is
+strictly better.
+FR-7.6 + A3. Residual: none.
+Hardcoded 20/200
+Yes — measured count is
+strictly better.
+FR-5.5 + A4. Residual: none.
+Claiming atomic rollback
+Yes — verified + re-restore
++ verify is honest and
+sufficient.
+§9.3 + §9.6 + A5 + A15. Residual: brief window where
+Flagsmith is partially restored — visible in audit, repaired by
+§9.6 loop. Accepted.
+Two rollouts, one flag
+Closed by 409 on all active
+states + atomic check +
+DB lock.
+§6.1 + A12 + A14. Residual: none.
+PENDING gap exploited
+Closed: PENDING blocks
+new starts until retried or
+cancelled.
+§6.1 + A14. Residual: a forgotten PENDING rollout blocks
+the flag until cancelled — visible in dashboard, operator can
+cancel. Accepted.
+Double-submit /
+double-webhook
+Closed by idempotency
+keys + exact webhook
+dedup.
+§6.6 + §10.1 + A8 + A16. Residual: webhook dedup keys
+expire after 24 h — a redelivery after 24 h triggers a
+harmless poll tick only. Accepted.
+Crash mid-tick /
+mid-rollback
+Closed by persisted
+counter + IN_PROGRESS
++ re-restore recovery.
+§3.3 + §9.6 + A6 + A15. Residual: none for a single
+instance.
+Simulator stuck ON
+Closed by timestamp
+expiry, not a timer.
+§8.2. Residual: none.
+Webhook spoof / replay /
+stale
+Closed: dedup + stale
+check + poll-wins.
+§10.1. Residual: webhook endpoint is localhost-only;
+production would need HMAC — out of scope, noted.
+
+
+=== PAGE 28 ===
+FlagPilot  —  Software Requirements Specification
+v2.2    FINAL
+Confidential    Local demonstration deployment only    See §11 for security scope
+Page 28
+Risk / Loophole
+Is the v2.2 choice better?
+Mitigation / Residual
+Audit tampering /
+mislabelling
+Trigger blocks UPDATE /
+DELETE; §12.1 blocks
+mislabelled actor/source.
+§4.2 + §12.1 + A7 + A16. Residual: anyone with the DB file
+can rewrite it — out of scope for a localhost demo;
+production needs signed / WORM audit. Accepted,
+documented.
+No auth
+Deliberate scope cut,
+mitigated by localhost-only.
+§11. Residual: anyone on the same laptop can call the API
+— accepted for demo, MUST NOT deploy to a shared host.
+Flagsmith segment API
+differs
+Fail loudly, do not fake.
+Locked pin + verification
+suite.
+§2.2 + §3.2 + A16. Residual: Day-1 slip risk — mitigated by
+the suite running before Day 2.
+Single controller = SPOF
+Yes for demo: simpler + no
+split-brain.
+§2.3. Residual: accepted; production would need leader
+election — out of scope.
+Demo dwell contradiction
+(v2.1)
+Fixed: demo dwell 15 s +
+observable-dwell
+budgeting.
+§6.3 + §13.3 + A13. Residual: none — demo no longer
+claims an advance before dwell expiry.
+16.1   What Was Deliberately NOT Added — And Why
+(1) No transactions table — would create a second rollback model.   (2) No cohort-vs-baseline statistics
+— adds false precision and a new loophole.   (3) No auto-retry after rollback — would flap a bad flag.   (4)
+No multi-flag / multivariate — scope creep. Each omission was tested against “does adding it make it
+better?” and failed that test for v2.2. If a future version needs any of them, it must add a new SRS section that
+names its loopholes — not silently extend v2.2.
+Appendix A   Environment & Docker Compose (Complete)
+The .env.example must list every key below. If a key is added to code, it must be added here in the same PR.
+.env.example — complete (normative)
+FLAGSMITH_API_URL_INTERNAL=http://flagsmith:8000
+FLAGSMITH_API_URL_EXTERNAL=http://127.0.0.1:8001
+FLAGSMITH_ENVIRONMENT_ID=<from Flagsmith>
+FLAGSMITH_API_KEY=<management key>
+DATABASE_URL=sqlite:///./flagpilot.db
+POLL_INTERVAL_SEC=10
+DEFAULT_DWELL_SEC=60
+DEMO_DWELL_SEC=15
+DEFAULT_ERROR_THRESHOLD=0.05
+DEFAULT_P95_MS=800
+MIN_REQUESTS_PER_STAGE=30
+REQUIRED_CONSECUTIVE_FAILURES=2
+BUCKET_HASH_SALT=
+DASHBOARD_URL=http://127.0.0.1:3000
+CONTROLLER_URL=http://127.0.0.1:8000
+
+
+=== PAGE 29 ===
+FlagPilot  —  Software Requirements Specification
+v2.2    FINAL
+Confidential    Local demonstration deployment only    See §11 for security scope
+Page 29
+docker-compose.yml — pinned images, 127.0.0.1, SQLite volume
+services:
+  flagsmith:
+    image: flagsmith/flagsmith:2.109.0  # PINNED + LOCKED — see §2.2
+    ports: ['127.0.0.1:8001:8000']
+  controller:
+    build: ./controller
+    ports: ['127.0.0.1:8000:8000']
+    env_file: .env
+    volumes: ['./data:/app/data']  # SQLite file persists
+  dashboard:
+    build: ./dashboard
+    ports: ['127.0.0.1:3000:3000']
+  # No Postgres. SQLite only.
+Compose MUST use 127.0.0.1 for every port. No :latest anywhere. Flagsmith's internal port is 8000
+inside its container, mapped to 8001 on the host to avoid clashing with the controller on 8000. The controller
+uses the INTERNAL URL inside Docker and the EXTERNAL URL when run outside Docker.
+Appendix B   Change Log, Repository Structure & Document
+Control
+B.1   Change Log
+Version
+Change
+v1.1
+Initial SRS. AND-gate, random traffic, cumulative metrics, hardcoded 20/200, SQLite-vs-Postgres
+contradiction, 10 s-vs-30 s poll, :latest, incomplete .env.example, duplicate §10.
+v1.2
+Fixed the five reviewed issues (OR-gate, cohort-aware traffic, measured cohort, verified rollback,
+127.0.0.1 + pinning) but re-introduced the Postgres contradiction and numbering errors.
+v2.0
+From-scratch rewrite: locked decisions (§2), idempotency, restart reconciliation, stale-webhook
+rejection, INSUFFICIENT_DATA ≠ PASS, simulator timestamp expiry, flag-name validation.
+v2.1
+Professional edition. Same normative content as v2.0, rebuilt with cover, contents, headers/footers,
+numbered requirements, styled tables, callouts, code blocks.
+v2.2 FINAL
+Review-fix edition. C1: demo dwell 15 s + observable-dwell budgeting (§6.3, §13.3). C2: two-flag
+demo + ROLLED_BACK-not-a-blocker vs KILLED-terminal (§9.2, §13). C3: crash-safe re-restore +
+verify loop (§9.6). C4: active-check incl. PENDING + ROLLBACK_IN_PROGRESS, atomic (§6.1). I1:
+PENDING until mutation + verification (§6.1). I2: Flagsmith pin locked, no TBD (§2.2). I3: §3.2
+verification suite. I4: traffic capacity via cycling, cap 10,000 (§8.1). I5: exact webhook dedup key
+(§10.1). I6: actor/source matrix (§12.1). New tests A13–A16.
+
+
+=== PAGE 30 ===
+FlagPilot  —  Software Requirements Specification
+v2.2    FINAL
+Confidential    Local demonstration deployment only    See §11 for security scope
+Page 30
+B.2   Repository Structure
+Repository layout
+/controller   — FastAPI app, engine, bucketing, metrics, rollback, audit
+/dashboard    — Next.js UI (polls controller only)
+/docker-compose.yml — pinned images, 127.0.0.1 ports, SQLite volume
+/.env.example        — complete list (Appendix A)
+/README.md           — setup, pinned Flagsmith version, §3.2 suite log, demo steps, l
+ocalhost-only warning
+/tests/             — OR-gate, cohort, window, rollback-verify, idempotency, restart,
+ PENDING, crash-recovery, dedup tests
+/tests/verify_flagsmith.py — §3.2 verification suite (checked in, with log)
+B.3   Document Control
+Field
+Detail
+Author
+FlagPilot build team
+Reviewers
+Demo reviewers / judges — §13 + §15 are the review checklist
+Approval
+Approved for build — no open decisions (§2). All ten review findings closed in §0, tested by
+A13–A16.
+Next review
+On any Flagsmith pin change — requires an SRS amendment (§2.2).
+Distribution
+Build team + demo reviewers. Local demonstration scope only (§11).
+ — End of FlagPilot SRS v2.2 FINAL —
+ Auto = baseline  ·  Panic = last safe stage  ·  Kill = OFF  ·  Every decision audited.
+
+
